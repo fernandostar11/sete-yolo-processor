@@ -1,0 +1,134 @@
+"""Private async API with durable SQLite queue. One worker owns model state.
+
+Start one Uvicorn process; shared/multiple replicas require a real job broker.
+No Supabase key, Gemini key or customer identity is sent to this processor.
+"""
+from contextlib import asynccontextmanager, contextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+from fastapi import FastAPI, Depends, Header, HTTPException, Request
+
+DATA=Path(os.getenv('SETE_DATA_DIR','/tmp/sete-yolo'));DATA.mkdir(parents=True,exist_ok=True)
+DB=DATA/'queue.sqlite3'
+stop=threading.Event();wake=threading.Event();model_ready=threading.Event()
+
+
+@contextmanager
+def db():
+    c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row
+    try:
+        c.execute('PRAGMA journal_mode=WAL')
+        with c:yield c
+    finally:c.close()
+
+
+def initialize():
+    with db() as c:
+        c.execute('create table if not exists jobs(id text primary key, fingerprint text, params text,status text,progress integer,result text,updated real)')
+        c.execute("update jobs set status='queued' where status='processing'")
+
+
+def authenticate(request:Request,authorization: str=Header(default='')):
+    # Render needs an unauthenticated readiness probe. It exposes only a boolean;
+    # processing requests and the diagnostic /health endpoint still require a key.
+    if request.url.path=='/readyz':return
+    key=os.getenv('YOLO_API_KEY','')
+    if len(key)<32 or not hmac.compare_digest(authorization,'Bearer '+key):raise HTTPException(401,'Unauthorized')
+
+
+def work():
+    from analyzer import Analyzer
+    analyzer=None
+    while not stop.is_set():
+        try:
+            if analyzer is None:analyzer=Analyzer();model_ready.set()
+            with db() as c:
+                row=c.execute("select * from jobs where status='queued' order by updated limit 1").fetchone()
+                if row:c.execute("update jobs set status='processing',updated=? where id=? and status='queued'",(time.time(),row['id']))
+            model_ready.set()
+            if not row:wake.wait(1);wake.clear();continue
+            key=row['id']
+            deadline=time.monotonic()+float(os.getenv('YOLO_JOB_TIMEOUT_SECONDS','1800'))
+            def progress(value):
+                with db() as c:c.execute("update jobs set progress=?,updated=? where id=? and status='processing'",(value,time.time(),key))
+            def canceled():
+                if time.monotonic()>deadline:raise TimeoutError('Video processing deadline')
+                with db() as c:state=c.execute('select status from jobs where id=?',(key,)).fetchone()
+                return stop.is_set() or not state or state['status']!='processing'
+            try:
+                result=analyzer.process(json.loads(row['params']),progress,canceled)
+                with db() as c:c.execute("update jobs set status='completed',progress=100,result=?,updated=? where id=? and status='processing'",(json.dumps(result),time.time(),key))
+            except InterruptedError:
+                # Redeploys requeue unfinished work; explicit cancellation stays
+                # canceled. Rebooting must not permanently poison an idempotent ID.
+                state='queued' if stop.is_set() else 'canceled'
+                with db() as c:c.execute("update jobs set status=?,updated=? where id=? and status='processing'",(state,time.time(),key))
+            except Exception:
+                # Never return download URLs, logs, credentials or stack traces.
+                with db() as c:c.execute("update jobs set status='failed',updated=? where id=? and status='processing'",(time.time(),key))
+        except Exception:
+            model_ready.clear();stop.wait(5)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if len(os.getenv('YOLO_API_KEY',''))<32:raise RuntimeError('Configure YOLO_API_KEY com pelo menos 32 caracteres.')
+    initialize();stop.clear();model_ready.clear();thread=threading.Thread(target=work,daemon=True);thread.start()
+    yield
+    stop.set();wake.set();thread.join(timeout=2);model_ready.clear()
+
+
+app=FastAPI(title='SETE video processor',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None,dependencies=[Depends(authenticate)])
+
+
+@app.get('/readyz')
+def ready():
+    if not model_ready.is_set():raise HTTPException(503,'Starting')
+    return {'ready':True}
+
+
+@app.get('/health')
+def health():return {'ready':model_ready.is_set(),'schema':'sete-tracking/1'}
+
+
+def validate_id(identity):
+    if not re.fullmatch(r'[a-fA-F0-9-]{36}-\d{1,5}',identity):raise HTTPException(400,'Invalid job ID')
+
+
+@app.put('/v1/jobs/{identity}')
+async def submit(identity:str,request:Request):
+    validate_id(identity)
+    body=await request.body()
+    if len(body)>2000:raise HTTPException(413,'Payload too large')
+    try:
+        p=json.loads(body)
+        if set(p)!={'video_id','start','end','color'}:raise ValueError()
+        if not isinstance(p['video_id'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}',p['video_id']):raise ValueError()
+        if type(p['start']) is not int or type(p['end']) is not int or not 0<=p['start']<p['end']<=21600 or p['end']-p['start']>300:raise ValueError()
+        if not isinstance(p['color'],str) or not 1<=len(p['color'])<=60:raise ValueError()
+    except (ValueError,KeyError,TypeError):raise HTTPException(400,'Invalid input')
+    payload=json.dumps(p,sort_keys=True);fingerprint=hashlib.sha256(payload.encode()).hexdigest()
+    with db() as c:
+        row=c.execute('select * from jobs where id=?',(identity,)).fetchone()
+        if row and row['fingerprint']!=fingerprint:raise HTTPException(409,'Job input conflict')
+        if not row:
+            c.execute("delete from jobs where updated<? and status in ('completed','failed','canceled')",(time.time()-86400,))
+            if c.execute("select count(*) from jobs where status in ('queued','processing')").fetchone()[0]>=20:raise HTTPException(429,'Queue full')
+            c.execute('insert into jobs values(?,?,?,?,?,?,?)',(identity,fingerprint,payload,'queued',0,None,time.time()))
+            row=c.execute('select * from jobs where id=?',(identity,)).fetchone()
+    wake.set()
+    return {'status':row['status'],'progress':row['progress'],**({'result':json.loads(row['result'])} if row['status']=='completed' else {})}
+
+
+@app.delete('/v1/jobs/{identity}')
+def cancel(identity:str):
+    validate_id(identity)
+    with db() as c:c.execute("update jobs set status='canceled',updated=? where id=? and status in ('queued','processing')",(time.time(),identity))
+    return {'status':'canceled'}

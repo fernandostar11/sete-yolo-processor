@@ -1,0 +1,18 @@
+FROM python:3.12-slim AS export
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir ultralytics==8.4.188 onnx onnxslim
+RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx',imgsz=320,opset=12,simplify=False,dynamic=False)"
+
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -u 1000 sete && mkdir /app && chown sete:sete /app
+WORKDIR /app
+RUN pip install --no-cache-dir opencv-python-headless==4.13.0.92 'numpy>=2,<3' PyYAML fastapi==0.162.0 uvicorn==0.54.0 yt-dlp==2026.10.21
+COPY --from=export --chown=sete:sete /build/yolov8n.onnx ./
+COPY --chown=sete:sete app.py analyzer.py lite.py serve.py ./
+USER sete
+ENV PYTHONUNBUFFERED=1 YOLO_BACKEND=opencv YOLO_MODEL=yolov8n.onnx YOLO_IMGSZ=320 YOLO_SAMPLE_FPS=2 OMP_NUM_THREADS=1
+EXPOSE 7860
+CMD ["python","serve.py"]

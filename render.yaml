@@ -1,0 +1,30 @@
+# Standalone deployment: copy this folder's contents to a private Git repository.
+# Free testing configuration; no persistent disk or paid compute.
+services:
+  - type: web
+    name: sete-yolo-processor
+    runtime: docker
+    plan: free
+    region: virginia
+    dockerfilePath: ./Dockerfile.free
+    dockerContext: .
+    autoDeployTrigger: 'off'
+    healthCheckPath: /readyz
+    numInstances: 1
+    envVars:
+      - key: YOLO_BACKEND
+        value: opencv
+      - key: YOLO_API_KEY
+        sync: false
+      - key: SETE_DATA_DIR
+        value: /tmp/sete-yolo
+      - key: YOLO_MODEL
+        value: yolov8n.onnx
+      - key: YOLO_IMGSZ
+        value: '320'
+      - key: YOLO_SAMPLE_FPS
+        value: '2'
+      - key: OMP_NUM_THREADS
+        value: '1'
+      - key: MKL_NUM_THREADS
+        value: '1'

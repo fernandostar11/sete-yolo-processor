@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+.venv
+__pycache__
+*.py[cod]
+*.sqlite3*
+*.pt
+*.mp4
+*.zip
+test_*.py
