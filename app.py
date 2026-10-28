@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from fastapi import FastAPI, Depends, Header, HTTPException, Request
@@ -18,6 +20,21 @@ from fastapi import FastAPI, Depends, Header, HTTPException, Request
 DATA=Path(os.getenv('SETE_DATA_DIR','/tmp/sete-yolo'));DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'queue.sqlite3'
 stop=threading.Event();wake=threading.Event();model_ready=threading.Event()
+
+
+def failure_code(error):
+    """Classify failures without exposing subprocess output, URLs or secrets."""
+    if isinstance(error,subprocess.TimeoutExpired):return 'source_timeout'
+    if isinstance(error,subprocess.CalledProcessError):
+        output=error.output or b''
+        message=(output.decode('utf-8',errors='replace') if isinstance(output,bytes) else str(output)).lower()
+        if any(s in message for s in ('not a bot','confirm you\u2019re not','confirm you\'re not','sign in to confirm')):return 'source_verification_required'
+        if 'certificate_verify_failed' in message:return 'source_certificate_error'
+        if any(s in message for s in ('private video','video unavailable','video has been removed','not available in your country')):return 'source_unavailable'
+        if 'requested format is not available' in message:return 'source_format_unavailable'
+        if 'ffmpeg' in message and 'not found' in message:return 'source_dependency_missing'
+        return 'source_download_failed'
+    return 'processing_failed'
 
 
 @contextmanager
@@ -70,9 +87,11 @@ def work():
                 # canceled. Rebooting must not permanently poison an idempotent ID.
                 state='queued' if stop.is_set() else 'canceled'
                 with db() as c:c.execute("update jobs set status=?,updated=? where id=? and status='processing'",(state,time.time(),key))
-            except Exception:
+            except Exception as error:
                 # Never return download URLs, logs, credentials or stack traces.
-                with db() as c:c.execute("update jobs set status='failed',updated=? where id=? and status='processing'",(time.time(),key))
+                code=failure_code(error)
+                logging.getLogger('sete.processor').warning('job_failed id=%s code=%s',key,code)
+                with db() as c:c.execute("update jobs set status='failed',result=?,updated=? where id=? and status='processing'",(json.dumps({'error_code':code}),time.time(),key))
         except Exception:
             model_ready.clear();stop.wait(5)
 
@@ -124,7 +143,10 @@ async def submit(identity:str,request:Request):
             c.execute('insert into jobs values(?,?,?,?,?,?,?)',(identity,fingerprint,payload,'queued',0,None,time.time()))
             row=c.execute('select * from jobs where id=?',(identity,)).fetchone()
     wake.set()
-    return {'status':row['status'],'progress':row['progress'],**({'result':json.loads(row['result'])} if row['status']=='completed' else {})}
+    result={'status':row['status'],'progress':row['progress']}
+    if row['status']=='completed':result['result']=json.loads(row['result'])
+    elif row['status']=='failed' and row['result']:result['error_code']=json.loads(row['result']).get('error_code','processing_failed')
+    return result
 
 
 @app.delete('/v1/jobs/{identity}')
