@@ -7,10 +7,11 @@ sdk: docker
 app_port: 7860
 ---
 
-Processador privado do SETE. Não é um site separado para o cliente usar:
-o técnico cola o link no SETE, o servidor solicita o rastreamento e o painel
-mostra o resultado. O Gemini continua verificando ações no vídeo e propondo
-ajustes em uma segunda etapa; YOLO não é um classificador validado de gols.
+Open-source player and ball tracking for handball videos (early stage).
+
+Given a YouTube video segment (up to 5 minutes), it detects and tracks players and the ball with YOLOv8, estimates which players belong to a chosen team by jersey color, and returns their positions in image coordinates.
+
+**Limitations:** it does not detect goals, and accuracy on handball has not been validated. The small, fast ball is often hard to detect.
 
 ## Subir e conectar
 
